@@ -1,20 +1,22 @@
 """Compliance & Risk Agent — the whole backend in one module.
 
-Flow: upload PDFs -> semantic retrieval (Chroma + fastembed) -> an LLM returns a
-structured Pydantic ``AgentAnswer`` -> auto-draft one Finding + one Risk ->
+Flow: upload PDFs -> semantic retrieval (API embeddings + SQLite cosine, lexical fallback) ->
+an LLM returns a structured Pydantic ``AgentAnswer`` -> auto-draft one Finding + one Risk ->
 citation guard -> a human approves the finding and grades the residual risk.
 
 Sections, in order:
   1. Config     — env-driven settings; LLM provider auto-detected from the .env key
   2. Schemas    — the AgentAnswer structured-output contract
-  3. Store      — SQLite system-of-record + Chroma vector index + PDF ingest
+  3. Store      — SQLite system-of-record + embedding blobs + PDF ingest
   4. Agent      — LangChain tools + LangGraph graph (retrieve -> analyze -> draft -> guard)
   5. Approvals  — human-in-the-loop gate
   6. API        — FastAPI app + static SPA
 """
+from array import array
 import io
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -31,12 +33,9 @@ from typing import List, Literal, Optional
 warnings.filterwarnings("ignore", message=r"Pydantic serializer warnings",
                         category=UserWarning, module=r"pydantic\..*")
 
-import chromadb
-from chromadb import EmbeddingFunction
 from fastapi import FastAPI, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
-from fastembed import TextEmbedding
 from langchain_core.tools import tool
 from langgraph.graph import END, StateGraph
 from pydantic import BaseModel, Field
@@ -124,15 +123,50 @@ if LLM_MODE == "ollama":
     LLM_MODEL_KWARGS["base_url"] = OLLAMA_URL
 
 
+_raw_gemini_embed = _env("GEMINI_EMBEDDING_MODEL", "GRC_GEMINI_EMBEDDING_MODEL",
+                          default="models/gemini-embedding-001")
+GEMINI_EMBEDDING_MODEL = (
+    _raw_gemini_embed if _raw_gemini_embed.startswith("models/")
+    else f"models/{_raw_gemini_embed}"
+)
+OPENAI_EMBEDDING_MODEL = _env("OPENAI_EMBEDDING_MODEL", "GRC_OPENAI_EMBEDDING_MODEL",
+                              default="text-embedding-3-small")
+EMBEDDING_DIM = int(_env("EMBEDDING_DIM", "GRC_EMBEDDING_DIM", default="768"))
+
+
+def _embed_backends_to_try() -> list:
+    """Ordered list of (backend_id, provider, model_name) for semantic search.
+
+    Returns [] in mock/lexical mode (no network calls); falls back to pure-Python
+    lexical scoring over SQLite chunks when no embedding API is available."""
+    explicit = (os.getenv("GRC_EMBED_MODE") or "auto").strip().lower()
+    if explicit in ("mock", "lexical", "none") or LLM_MODE == "mock":
+        return []
+    if explicit == "gemini":
+        return [(f"gemini:{GEMINI_EMBEDDING_MODEL}:{EMBEDDING_DIM}", "gemini", GEMINI_EMBEDDING_MODEL)] if GEMINI_API_KEY else []
+    if explicit == "openai":
+        return [(f"openai:{OPENAI_EMBEDDING_MODEL}:{EMBEDDING_DIM}", "openai", OPENAI_EMBEDDING_MODEL)] if OPENAI_API_KEY else []
+    backends = []
+    if GEMINI_API_KEY:
+        backends.append((f"gemini:{GEMINI_EMBEDDING_MODEL}:{EMBEDDING_DIM}", "gemini", GEMINI_EMBEDDING_MODEL))
+    if OPENAI_API_KEY:
+        backends.append((f"openai:{OPENAI_EMBEDDING_MODEL}:{EMBEDDING_DIM}", "openai", OPENAI_EMBEDDING_MODEL))
+    return backends
+
+
 def llm_status() -> dict:
     """What provider will actually be used, and why — surfaced at startup and at
     GET /api/health so a misconfigured key is obvious instead of silent."""
     keys = [n for n, v in (("gemini", GEMINI_API_KEY), ("openai", OPENAI_API_KEY),
                             ("anthropic", ANTHROPIC_API_KEY)) if v]
+    emb = _embed_backends_to_try()
     return {
         "mode": LLM_MODE,
         "provider": LLM_PROVIDER,
         "model": LLM_MODEL,
+        "embedding_mode": emb[0][1] if emb else "lexical",
+        "embedding_model": emb[0][2] if emb else "lexical",
+        "embedding_dim": EMBEDDING_DIM if emb else None,
         "forced_by_GRC_LLM_MODE": bool(os.getenv("GRC_LLM_MODE") and os.getenv("GRC_LLM_MODE") != "auto"),
         "api_keys_detected": keys,
         "dotenv_path": _dotenv_path,
@@ -158,16 +192,10 @@ else:
         file=sys.stderr,
     )
 
-EMBEDDING_MODEL = _env("EMBEDDING_MODEL", "GRC_EMBEDDING_MODEL", default="BAAI/bge-small-en-v1.5")
 CHUNK_SIZE = int(_env("CHUNK_SIZE", "GRC_CHUNK_SIZE", default="700"))
 CHUNK_OVERLAP = int(_env("CHUNK_OVERLAP", "GRC_CHUNK_OVERLAP", default="100"))
 
 DB_PATH = os.getenv("GRC_DB", os.path.join(_ROOT, "data", "grc.db"))
-CHROMA_DIR = os.getenv("GRC_CHROMA_DIR", os.path.join(os.path.dirname(DB_PATH), "chroma"))
-# FastEmbed's default cache is the OS temp dir, which macOS can wipe and which
-# forces a Hugging Face re-download on every cold start. Keep it next to the DB.
-EMBED_CACHE_DIR = os.getenv("GRC_EMBED_CACHE", os.path.join(_ROOT, "data", "fastembed"))
-os.environ.setdefault("FASTEMBED_CACHE_PATH", EMBED_CACHE_DIR)
 SAMPLE_DOCS = os.path.join(_ROOT, "sample_docs")
 os.makedirs(SAMPLE_DOCS, exist_ok=True)
 if os.path.isdir(os.path.join(_ROOT, "static")):
@@ -244,6 +272,11 @@ CREATE TABLE IF NOT EXISTS doc_chunks (
     chunk_index  INTEGER,
     text         TEXT
 );
+CREATE TABLE IF NOT EXISTS chunk_embeddings (
+    chunk_id     INTEGER PRIMARY KEY,
+    model        TEXT,
+    vector       BLOB
+);
 CREATE TABLE IF NOT EXISTS findings (
     id           TEXT PRIMARY KEY,
     title        TEXT,
@@ -287,7 +320,7 @@ def init_db():
 
 def reset_db():
     with _conn() as c:
-        for t in ("documents", "doc_chunks", "findings", "risks"):
+        for t in ("chunk_embeddings", "documents", "doc_chunks", "findings", "risks"):
             c.execute(f"DELETE FROM {t}")
         c.execute("DELETE FROM sqlite_sequence WHERE name IN ('documents','doc_chunks')")
 
@@ -298,6 +331,10 @@ def add_document(filename, chunks):
     chunk_rows = [{id, chunk_index, text}, ...] in input order — the caller needs
     those ids to index the chunks into the vector store."""
     with _conn() as c:
+        c.execute(
+            "DELETE FROM chunk_embeddings WHERE chunk_id IN (SELECT id FROM doc_chunks WHERE filename=?)",
+            (filename,),
+        )
         c.execute("DELETE FROM doc_chunks WHERE filename=?", (filename,))
         c.execute("DELETE FROM documents WHERE filename=?", (filename,))
         cur = c.execute(
@@ -432,121 +469,156 @@ def _set_risk_graded(rid, residual_score, mitigation):
         )
 
 
-# --- vector index: ChromaDB (persistent) + fastembed --------------------
-_VS_COLLECTION_NAME = "doc_chunks"
-_vs_embedder = None
-_vs_client = None
-_vs_collection = None
+# --- vector index: SQLite float32 blobs + API embeddings (lexical fallback) ---
+def _l2_normalize(vec: list) -> list:
+    norm = math.sqrt(sum(float(x) * float(x) for x in vec))
+    if not norm:
+        return [float(x) for x in vec]
+    return [float(x) / norm for x in vec]
 
 
-def _seed_embed_cache_from_temp():
-    """Reuse a successful FastEmbed download that landed in the OS temp cache."""
-    import shutil
-    import tempfile
-
-    def _has_models(path):
-        try:
-            return any(name.startswith("models--") for name in os.listdir(path))
-        except OSError:
-            return False
-
-    if _has_models(EMBED_CACHE_DIR):
-        return
-    src = os.path.join(tempfile.gettempdir(), "fastembed_cache")
-    if not _has_models(src):
-        return
-    try:
-        os.makedirs(EMBED_CACHE_DIR, exist_ok=True)
-        shutil.copytree(src, EMBED_CACHE_DIR, dirs_exist_ok=True)
-        log.info("Copied embedding cache from %s -> %s", src, EMBED_CACHE_DIR)
-    except OSError as e:
-        log.warning("Could not seed embedding cache from temp: %s", e)
+def _pack_vec(vec: list) -> bytes:
+    return array("f", _l2_normalize(vec)).tobytes()
 
 
-def _load_text_embedding(model_name: str):
-    _seed_embed_cache_from_temp()
-    os.makedirs(EMBED_CACHE_DIR, exist_ok=True)
-    try:
-        return TextEmbedding(model_name, cache_dir=EMBED_CACHE_DIR)
-    except Exception as e:
-        log.error("Failed to initialize FastEmbed model %s: %s", model_name, e)
-        raise RuntimeError(
-            f"Failed to load embedding model '{model_name}': {e}. "
-            f"The ONNX weights are downloaded once from Hugging Face and stored in "
-            f"'{EMBED_CACHE_DIR}'. Check internet access, or set HF_TOKEN if the Hub "
-            f"is rate-limiting unauthenticated downloads."
-        ) from e
+def _unpack_vec(blob: bytes) -> array:
+    arr = array("f")
+    arr.frombytes(blob)
+    return arr
 
 
-class _FastEmbedFunction(EmbeddingFunction):
-    """Chroma embedding function backed by a local fastembed ONNX model."""
-
-    def __init__(self, model_name: str = EMBEDDING_MODEL):
-        self.model_name = model_name
-
-    def __call__(self, input):
-        global _vs_embedder
-        if _vs_embedder is None:
-            _vs_embedder = _load_text_embedding(self.model_name)
-        return [vec.tolist() for vec in _vs_embedder.embed(list(input))]
-
-    @staticmethod
-    def name():
-        return "fastembed"
-
-    def get_config(self):
-        return {"model_name": self.model_name}
-
-    @staticmethod
-    def build_from_config(config):
-        return _FastEmbedFunction(model_name=config["model_name"])
+def _dot(a, b) -> float:
+    return sum(x * y for x, y in zip(a, b))
 
 
-def _vs():
-    global _vs_client, _vs_collection
-    if _vs_collection is None:
-        os.makedirs(CHROMA_DIR, exist_ok=True)
-        _vs_client = chromadb.PersistentClient(path=CHROMA_DIR)
-        _vs_collection = _vs_client.get_or_create_collection(
-            _VS_COLLECTION_NAME, embedding_function=_FastEmbedFunction()
+@lru_cache(maxsize=4)
+def _embed_client(provider: str, model_name: str):
+    if provider == "gemini":
+        from langchain_google_genai import GoogleGenerativeAIEmbeddings
+
+        return GoogleGenerativeAIEmbeddings(model=model_name)
+    if provider == "openai":
+        from langchain_openai import OpenAIEmbeddings
+
+        return OpenAIEmbeddings(
+            model=model_name,
+            dimensions=EMBEDDING_DIM,
+            max_retries=1,
+            request_timeout=20,
         )
-    return _vs_collection
+    raise ValueError(f"Unsupported embedding provider: {provider}")
+
+
+def _embed_texts(provider: str, model_name: str, texts: list) -> list:
+    client = _embed_client(provider, model_name)
+    if provider == "gemini":
+        return client.embed_documents(texts, output_dimensionality=EMBEDDING_DIM)
+    return client.embed_documents(texts)
+
+
+def _embed_query(provider: str, model_name: str, query: str) -> list:
+    client = _embed_client(provider, model_name)
+    if provider == "gemini":
+        return client.embed_query(query, output_dimensionality=EMBEDDING_DIM)
+    return client.embed_query(query)
+
+
+def _store_embeddings(backend_id: str, chunk_ids: list, vectors: list) -> None:
+    with _conn() as c:
+        c.executemany(
+            "INSERT OR REPLACE INTO chunk_embeddings(chunk_id, model, vector) VALUES (?,?,?)",
+            [(cid, backend_id, _pack_vec(vec)) for cid, vec in zip(chunk_ids, vectors)],
+        )
+
+
+def _lexical_similar(query: str, chunks: list, n_results: int) -> list:
+    """Zero-dependency fallback ranker used in mock/offline mode or if embedding APIs fail."""
+    tokens = _content_tokens(query)
+    if not tokens:
+        return [c["id"] for c in chunks[:n_results]]
+    specific = tokens - _GENERIC_TOKENS
+    scored = []
+    for c in chunks:
+        text = c["text"].lower()
+        hits = {t for t in tokens if t in text}
+        if not hits:
+            continue
+        score = len(hits) + len(hits & specific)
+        scored.append((score, -c["id"], c["id"]))
+    scored.sort(reverse=True)
+    return [cid for _, _, cid in scored[:n_results]]
 
 
 def index_chunks(filename: str, rows: list):
-    """(Re)index all chunks for `filename`. `rows` = [{id, chunk_index, text}, ...]."""
-    col = _vs()
-    col.delete(where={"filename": filename})
+    """(Re)embed all chunks for `filename` into SQLite. `rows` = [{id, chunk_index, text}, ...]."""
+    with _conn() as c:
+        if rows:
+            ids = [r["id"] for r in rows]
+            placeholders = ",".join("?" * len(ids))
+            c.execute(f"DELETE FROM chunk_embeddings WHERE chunk_id IN ({placeholders})", ids)
+        else:
+            c.execute(
+                "DELETE FROM chunk_embeddings WHERE chunk_id IN (SELECT id FROM doc_chunks WHERE filename=?)",
+                (filename,),
+            )
     if not rows:
         return
-    col.add(
-        ids=[str(r["id"]) for r in rows],
-        documents=[r["text"] for r in rows],
-        metadatas=[{"filename": filename, "chunk_index": r["chunk_index"]} for r in rows],
-    )
+    texts = [r["text"] for r in rows]
+    chunk_ids = [r["id"] for r in rows]
+    for backend_id, provider, model_name in _embed_backends_to_try():
+        try:
+            vectors = _embed_texts(provider, model_name, texts)
+            _store_embeddings(backend_id, chunk_ids, vectors)
+            return
+        except Exception as e:  # noqa: BLE001 — fall through to next provider or lexical
+            log.warning("Embedding ingest failed via %s (%s): %s", backend_id, type(e).__name__, e)
 
 
 def query_similar(query: str, n_results: int = 6) -> list:
-    """Chunk ids ranked by semantic similarity to `query` (best first)."""
-    col = _vs()
-    count = col.count()
-    if count == 0:
+    """Chunk ids ranked by cosine similarity to `query` (lexical fallback if offline)."""
+    with _conn() as c:
+        chunks = [dict(r) for r in c.execute("SELECT id, text FROM doc_chunks ORDER BY id")]
+    if not chunks:
         return []
-    res = col.query(query_texts=[query], n_results=min(n_results, count))
-    return [int(i) for i in res["ids"][0]]
+    for backend_id, provider, model_name in _embed_backends_to_try():
+        try:
+            q_vec = _l2_normalize(_embed_query(provider, model_name, query))
+            with _conn() as c:
+                existing = {
+                    r["chunk_id"]: r["vector"]
+                    for r in c.execute(
+                        "SELECT chunk_id, vector FROM chunk_embeddings WHERE model=?",
+                        (backend_id,),
+                    )
+                }
+            # Lazily backfill chunks uploaded offline or under a different embedding model.
+            missing = [ch for ch in chunks if ch["id"] not in existing]
+            if missing:
+                new_vecs = _embed_texts(provider, model_name, [ch["text"] for ch in missing])
+                _store_embeddings(backend_id, [ch["id"] for ch in missing], new_vecs)
+                for ch, vec in zip(missing, new_vecs):
+                    existing[ch["id"]] = _pack_vec(vec)
+            scored = []
+            for ch in chunks:
+                blob = existing.get(ch["id"])
+                if not blob:
+                    continue
+                vec = _unpack_vec(blob)
+                if len(vec) != len(q_vec):
+                    continue
+                scored.append((_dot(q_vec, vec), ch["id"]))
+            if scored:
+                scored.sort(key=lambda x: -x[0])
+                return [cid for _, cid in scored[:n_results]]
+        except Exception as e:  # noqa: BLE001 — fall through to next provider or lexical
+            log.warning("Embedding query failed via %s (%s): %s", backend_id, type(e).__name__, e)
+    return _lexical_similar(query, chunks, n_results)
 
 
 def vector_reset():
-    """Drop and recreate the Chroma collection (used by /api/reset)."""
-    global _vs_client, _vs_collection
-    if _vs_client is None:
-        _vs()
-    try:
-        _vs_client.delete_collection(_VS_COLLECTION_NAME)
-    except Exception:
-        pass
-    _vs_collection = None
-    _vs()
+    """Drop all stored chunk embeddings (used by /api/reset)."""
+    with _conn() as c:
+        c.execute("DELETE FROM chunk_embeddings")
 
 
 # --- PDF ingest --------------------------------------------------------
@@ -902,8 +974,8 @@ def analyze(question: str, chunks: list) -> dict:
 # --- LangChain tools the agent can call --------------------------------
 @tool
 def search_documents(query: str) -> list:
-    """Semantic search over ingested PDF chunks (fastembed + ChromaDB). Returns a
-    ranked list of {id, filename, chunk_index, text}, best match first."""
+    """Semantic search over ingested PDF chunks (SQLite vectors + API embeddings,
+    lexical fallback offline). Returns a ranked list of {id, filename, chunk_index, text}."""
     return get_chunks_by_ids(query_similar(query, n_results=6))
 
 
@@ -1095,6 +1167,10 @@ async def upload(files: list[UploadFile]):
             # Roll back any partial database insertions for this document
             try:
                 with _conn() as c:
+                    c.execute(
+                        "DELETE FROM chunk_embeddings WHERE chunk_id IN (SELECT id FROM doc_chunks WHERE filename=?)",
+                        (f.filename,),
+                    )
                     c.execute("DELETE FROM doc_chunks WHERE filename=?", (f.filename,))
                     c.execute("DELETE FROM documents WHERE filename=?", (f.filename,))
             except Exception:

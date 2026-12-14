@@ -1,21 +1,18 @@
-fastapi
-uvicorn[standard]
-pypdf
-python-multipart
-python-dotenv
-langchain
-langchain-core
-langgraph
-pydantic
-chromadb
-fastembed
-reportlab
-httpx
-pytest
+fastapi==0.128.8
+uvicorn==0.39.0
+pypdf==6.16.2
+python-multipart==0.0.20
+python-dotenv==1.2.1
+langchain==0.3.30
+langchain-core==0.3.86
+langgraph==0.6.11
+pydantic==2.13.5
+reportlab==5.0.1
+httpx==0.28.1
+pytest==8.4.2
 
-# LLM providers (lazy-imported by app.py via init_chat_model;
-# only the one matching the API key in .env is actually used at runtime).
-langchain-google-genai
-langchain-openai
-langchain-anthropic
-langchain-ollama
+# LLM & embedding providers (lazy-imported by app.py;
+# only the one matching the API key in .env / Render env is used at runtime).
+langchain-google-genai==2.1.12
+langchain-openai==0.3.35
+langchain-anthropic==0.3.22

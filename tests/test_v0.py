@@ -113,3 +113,40 @@ def test_human_gate_requires_valid_residual():
 
     fid = pend["findings"][0]["id"]
     assert client.post(f"/api/approvals/finding/{fid}/approve").json()["status"] == "official"
+
+
+def test_sqlite_vector_ranking_and_backfill(monkeypatch):
+    import app as grc
+
+    _upload()
+    chunks = all_chunks()
+    # Map each chunk to an orthogonal basis vector based on its topic so cosine
+    # ranking deterministically selects the encryption chunk even without keywords.
+    def fake_embed_texts(provider, model_name, texts):
+        out = []
+        for t in texts:
+            tl = t.lower()
+            out.append([1.0, 0.0, 0.0] if "aes-256" in tl else [0.0, 1.0, 0.0])
+        return out
+
+    monkeypatch.setattr(
+        grc, "_embed_backends_to_try",
+        lambda: [("fake:test:3", "fake", "test")],
+    )
+    monkeypatch.setattr(grc, "_embed_texts", fake_embed_texts)
+    monkeypatch.setattr(grc, "_embed_query", lambda p, m, q: [1.0, 0.0, 0.0])
+
+    hits = grc.query_similar("completely unrelated wording", n_results=1)
+    assert len(hits) == 1
+    top = next(c for c in chunks if c["id"] == hits[0])
+    assert "aes-256" in top["text"].lower()
+
+    # If the embedding API throws, query_similar falls back cleanly to lexical search.
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("api down")
+
+    monkeypatch.setattr(grc, "_embed_query", boom)
+    fallback = grc.query_similar("AWS KMS encryption", n_results=1)
+    assert len(fallback) == 1
+    assert "kms" in next(c for c in chunks if c["id"] == fallback[0])["text"].lower()
+
